@@ -6,12 +6,12 @@ import fs from 'fs';
 import multer from 'multer';
 import os from 'os';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { promisify } from 'util';
-import { createServer as createViteServer } from 'vite';
-import { buildDemoTrackData, DEMO_TRACKS } from './server/audio/demoTracks';
-import { extractDspSummary, runLocalDspTranscription } from './server/audio/dsp';
-import { transcribeAudioWithGemini } from './server/audio/geminiTranscriber';
-import { fetchYouTubeMetadata, tryDownloadYouTubeAudio, YouTubeError } from './server/youtube';
+import { buildDemoTrackData, DEMO_TRACKS } from './server/audio/demoTracks.ts';
+import { extractDspSummary, runLocalDspTranscription } from './server/audio/dsp.ts';
+import { transcribeAudioWithGemini } from './server/audio/geminiTranscriber.ts';
+import { fetchYouTubeMetadata, tryDownloadYouTubeAudio, YouTubeError } from './server/youtube.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -165,9 +165,39 @@ async function runTranscriptionPipeline(params: {
   }
 }
 
-async function startServer() {
+function methodNotAllowed(allowedMethods: string[]) {
+  const allowHeader = Array.from(new Set([...allowedMethods, 'OPTIONS'])).join(', ');
+  return (req: express.Request, res: express.Response) => {
+    res.setHeader('Allow', allowHeader);
+    res.status(405).json({
+      error: `Method ${req.method} is not allowed for ${req.path}. Supported methods: ${allowedMethods.join(', ')}.`,
+      errorCode: 'METHOD_NOT_ALLOWED',
+      allowedMethods,
+    });
+  };
+}
+
+export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
+
+  // CORS & OPTIONS preflight handling for API endpoints
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -175,11 +205,13 @@ async function startServer() {
       hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
     });
   });
+  app.all('/api/health', methodNotAllowed(['GET', 'HEAD']));
 
   // List real studio demo tracks
   app.get('/api/demos', (_req, res) => {
     res.json({ demos: DEMO_TRACKS });
   });
+  app.all('/api/demos', methodNotAllowed(['GET', 'HEAD']));
 
   // Synthesize real playable WAV audio + return transcription for a demo track
   app.post('/api/demos/:id/transcribe', async (req, res) => {
@@ -201,11 +233,12 @@ async function startServer() {
       });
     }
   });
+  app.all('/api/demos/:id/transcribe', methodNotAllowed(['POST']));
 
   // Fetch real YouTube video metadata
   app.post('/api/youtube/metadata', async (req, res) => {
     try {
-      const url = String(req.body?.url || '');
+      const url = String(req.body?.url || req.body?.youtubeUrl || '');
       const metadata = await fetchYouTubeMetadata(url);
       res.json({ metadata });
     } catch (err) {
@@ -219,12 +252,13 @@ async function startServer() {
       });
     }
   });
+  app.all('/api/youtube/metadata', methodNotAllowed(['POST']));
 
   // Attempt YouTube audio download + transcription; honestly inform user if audio is restricted
   app.post('/api/youtube/transcribe', async (req, res) => {
     let downloadedPath: string | undefined;
     try {
-      const url = String(req.body?.url || '');
+      const url = String(req.body?.url || req.body?.youtubeUrl || '');
       const mode = req.body?.mode === 'dsp' ? 'dsp' : 'ai';
       const metadata = await fetchYouTubeMetadata(url);
 
@@ -287,6 +321,7 @@ async function startServer() {
       });
     }
   });
+  app.all('/api/youtube/transcribe', methodNotAllowed(['POST']));
 
   // Audio upload transcription endpoint (MP3, WAV, M4A, OGG, FLAC, WebM)
   app.post('/api/audio/upload', upload.single('audio'), async (req, res) => {
@@ -342,6 +377,7 @@ async function startServer() {
       res.status(500).json({ error: message, errorCode: 'UPLOAD_TRANSCRIBE_ERROR' });
     }
   });
+  app.all('/api/audio/upload', methodNotAllowed(['POST']));
 
   // HTTP Range-capable audio stream for crisp seeking & playback speed changes
   app.get('/api/audio/stream/:fileId', (req, res) => {
@@ -379,6 +415,7 @@ async function startServer() {
       fs.createReadStream(fullPath).pipe(res);
     }
   });
+  app.all('/api/audio/stream/:fileId', methodNotAllowed(['GET', 'HEAD']));
 
   // Ensure unknown /api/* routes always return structured JSON (never HTML fallback)
   app.use('/api', (_req, res) => {
@@ -421,8 +458,15 @@ async function startServer() {
     }
   );
 
+  return app;
+}
+
+export async function startServer() {
+  const app = createApiApp();
+
   // Vite middleware in dev, static dist in production
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -442,7 +486,13 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Tabbit server:', err);
-  process.exit(1);
-});
+const isEntrypoint =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isEntrypoint) {
+  startServer().catch((err) => {
+    console.error('Failed to start Tabbit server:', err);
+    process.exit(1);
+  });
+}

@@ -1,5 +1,5 @@
-import { freqToMidi, midiToNoteInfo, optimizeGuitarFingerings } from '../../src/lib/tabGenerator';
-import { classifyNoteDivision } from '../../src/lib/rhythmEngine';
+import { freqToMidi, midiToNoteInfo, optimizeGuitarFingerings } from '../../src/lib/tabGenerator.ts';
+import { classifyNoteDivision } from '../../src/lib/rhythmEngine.ts';
 import type {
   ChordEvent,
   InstrumentPart,
@@ -7,7 +7,7 @@ import type {
   SongTranscription,
   TabNote,
   TimeSignature,
-} from '../../src/types/music';
+} from '../../src/types/music.ts';
 
 const PITCH_NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
 

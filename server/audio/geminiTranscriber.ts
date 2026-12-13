@@ -1,6 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { classifyNoteDivision } from '../../src/lib/rhythmEngine';
-import { midiToNoteInfo, noteNameToMidi, optimizeGuitarFingerings } from '../../src/lib/tabGenerator';
+import { classifyNoteDivision } from '../../src/lib/rhythmEngine.ts';
+import { midiToNoteInfo, noteNameToMidi, optimizeGuitarFingerings } from '../../src/lib/tabGenerator.ts';
 import type {
   ChordEvent,
   InstrumentPart,
@@ -9,7 +9,7 @@ import type {
   TabNote,
   Technique,
   TimeSignature,
-} from '../../src/types/music';
+} from '../../src/types/music.ts';
 
 function createGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;

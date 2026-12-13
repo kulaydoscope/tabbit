@@ -1,6 +1,6 @@
-import type { InstrumentPart, SongTranscription, TabNote } from '../../src/types/music';
-import { optimizeGuitarFingerings } from '../../src/lib/tabGenerator';
-import { encodeWavPcm } from './dsp';
+import type { InstrumentPart, SongTranscription, TabNote } from '../../src/types/music.ts';
+import { optimizeGuitarFingerings } from '../../src/lib/tabGenerator.ts';
+import { encodeWavPcm } from './dsp.ts';
 
 export interface DemoTrackSpec {
   id: string;

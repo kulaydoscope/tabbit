@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSafeJsonResponse } from './apiClient';
-import { fetchYouTubeMetadata, YouTubeError } from '../../server/youtube';
+import type { AddressInfo } from 'node:net';
+import { parseSafeJsonResponse } from './apiClient.ts';
+import { fetchYouTubeMetadata, YouTubeError } from '../../server/youtube.ts';
+import { createApiApp } from '../../server.ts';
 
 function makeResponse(
   body: string,
@@ -45,7 +47,7 @@ test('parseSafeJsonResponse rejects unexpected non-JSON content types (e.g. HTML
   await assert.rejects(() => parseSafeJsonResponse(res), /unexpected response format/i);
 });
 
-test('parseSafeJsonResponse extracts structured backend error and handles status fallbacks', async () => {
+test('parseSafeJsonResponse extracts structured backend error and handles status fallbacks including 405', async () => {
   const unavailable = makeResponse(
     JSON.stringify({ error: 'This video is unavailable or restricted.', errorCode: 'VIDEO_UNAVAILABLE' }),
     { status: 404 }
@@ -54,6 +56,18 @@ test('parseSafeJsonResponse extracts structured backend error and handles status
     () => parseSafeJsonResponse(unavailable),
     (err: Error) => err.message === 'This video is unavailable or restricted.'
   );
+
+  const empty405 = makeResponse('', { status: 405 });
+  await assert.rejects(() => parseSafeJsonResponse(empty405), /405 Method Not Allowed/i);
+
+  const json405 = makeResponse(
+    JSON.stringify({
+      error: 'Method GET is not allowed for /api/youtube/transcribe. Supported methods: POST.',
+      errorCode: 'METHOD_NOT_ALLOWED',
+    }),
+    { status: 405 }
+  );
+  await assert.rejects(() => parseSafeJsonResponse(json405), /Supported methods: POST/i);
 
   const empty500 = makeResponse('', { status: 500 });
   await assert.rejects(() => parseSafeJsonResponse(empty500), /No response body/i);
@@ -81,4 +95,58 @@ test('fetchYouTubeMetadata rejects empty and invalid YouTube URLs with structure
     () => fetchYouTubeMetadata('https://notyoutube.com/watch?v=12345'),
     (err: unknown) => err instanceof YouTubeError && err.statusCode === 400 && err.errorCode === 'INVALID_URL'
   );
+});
+
+test('Express API server handles POST/GET routes, OPTIONS preflight, and 405 Allow headers', async () => {
+  const app = createApiApp();
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const addr = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // Unsupported GET on POST-only /api/youtube/transcribe -> 405 + Allow: POST, OPTIONS
+    const getYtRes = await fetch(`${baseUrl}/api/youtube/transcribe`);
+    assert.equal(getYtRes.status, 405);
+    assert.equal(getYtRes.headers.get('allow'), 'POST, OPTIONS');
+    const getYtBody = (await getYtRes.json()) as { errorCode: string; allowedMethods: string[] };
+    assert.equal(getYtBody.errorCode, 'METHOD_NOT_ALLOWED');
+    assert.deepEqual(getYtBody.allowedMethods, ['POST']);
+
+    // Unsupported POST on GET-only /api/demos -> 405 + Allow: GET, HEAD, OPTIONS
+    const postDemosRes = await fetch(`${baseUrl}/api/demos`, { method: 'POST' });
+    assert.equal(postDemosRes.status, 405);
+    assert.equal(postDemosRes.headers.get('allow'), 'GET, HEAD, OPTIONS');
+
+    // Unsupported GET on POST-only /api/audio/upload -> 405 + Allow: POST, OPTIONS
+    const getUploadRes = await fetch(`${baseUrl}/api/audio/upload`);
+    assert.equal(getUploadRes.status, 405);
+    assert.equal(getUploadRes.headers.get('allow'), 'POST, OPTIONS');
+
+    // CORS preflight OPTIONS -> 204
+    const optionsRes = await fetch(`${baseUrl}/api/youtube/transcribe`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://example.com',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    assert.equal(optionsRes.status, 204);
+    assert.equal(optionsRes.headers.get('access-control-allow-origin'), 'https://example.com');
+    assert.ok(optionsRes.headers.get('access-control-allow-methods')?.includes('POST'));
+
+    // Valid POST /api/youtube/transcribe with invalid URL -> structured 400 JSON
+    const badUrlRes = await fetch(`${baseUrl}/api/youtube/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com/not-yt' }),
+    });
+    assert.equal(badUrlRes.status, 400);
+    const badUrlJson = (await badUrlRes.json()) as { errorCode: string };
+    assert.equal(badUrlJson.errorCode, 'INVALID_URL');
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+  }
 });

@@ -34,6 +34,11 @@ export async function parseSafeJsonResponse<T>(response: Response): Promise<T> {
       }
     }
 
+    if (response.status === 405) {
+      throw new Error(
+        'The transcription API rejected this HTTP method (405 Method Not Allowed). Please ensure the backend server is running.'
+      );
+    }
     if (response.status === 413) {
       throw new Error('The audio file is too large. Please upload a file under 50 MB.');
     }

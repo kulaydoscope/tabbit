@@ -1,8 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import { chooseFormat, Ytdl } from '@distube/ytdl-core';
-import { getYouTubeThumbnailUrl, parseYouTubeUrl } from '../src/lib/youtube';
-import type { YouTubeMetadata } from '../src/types/music';
+import { getYouTubeThumbnailUrl, parseYouTubeUrl } from '../src/lib/youtube.ts';
+import type { YouTubeMetadata } from '../src/types/music.ts';
 
 interface OEmbedResponse {
   title?: string;
