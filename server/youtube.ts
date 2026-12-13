@@ -10,27 +10,88 @@ interface OEmbedResponse {
   thumbnail_url?: string;
 }
 
-const ytdlClient = new Ytdl({ timeoutMs: 7000 });
+export class YouTubeError extends Error {
+  statusCode: number;
+  errorCode: string;
+
+  constructor(message: string, statusCode = 400, errorCode = 'YOUTUBE_ERROR') {
+    super(message);
+    this.name = 'YouTubeError';
+    this.statusCode = statusCode;
+    this.errorCode = errorCode;
+  }
+}
+
+const ytdlClient = new Ytdl({ timeoutMs: 5000 });
 
 export async function fetchYouTubeMetadata(rawUrl: string): Promise<YouTubeMetadata> {
   const parsed = parseYouTubeUrl(rawUrl);
   if (!parsed.valid || !parsed.videoId || !parsed.canonicalUrl) {
-    throw new Error('Please enter a valid YouTube link (e.g. youtube.com/watch?v=... or youtu.be/...).');
+    throw new YouTubeError(
+      'Please enter a valid YouTube link (e.g. youtube.com/watch?v=... or youtu.be/...).',
+      400,
+      'INVALID_URL'
+    );
   }
 
   const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(parsed.canonicalUrl)}&format=json`;
-  const resp = await fetch(oembedUrl, {
-    headers: { 'User-Agent': 'Tabbit/1.0' },
-  });
-
-  if (!resp.ok) {
-    if (resp.status === 404 || resp.status === 401 || resp.status === 403) {
-      throw new Error('YouTube video not found or embedding is restricted by the uploader.');
-    }
-    throw new Error(`Could not retrieve YouTube video metadata (HTTP ${resp.status}).`);
+  let resp: Response;
+  try {
+    resp = await fetch(oembedUrl, {
+      headers: { 'User-Agent': 'Tabbit/1.0' },
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    throw new YouTubeError(
+      'Unable to retrieve song information. Please try again.',
+      502,
+      'METADATA_NETWORK_ERROR'
+    );
   }
 
-  const data = (await resp.json()) as OEmbedResponse;
+  const contentType = resp.headers.get('content-type') || '';
+  const bodyText = await resp.text();
+
+  if (!resp.ok) {
+    if (resp.status === 429) {
+      throw new YouTubeError(
+        'YouTube is temporarily rate-limiting requests. Please try again in a moment.',
+        429,
+        'RATE_LIMITED'
+      );
+    }
+    if (resp.status === 404 || resp.status === 401 || resp.status === 403 || resp.status === 400) {
+      throw new YouTubeError(
+        'This video is unavailable or restricted.',
+        404,
+        'VIDEO_UNAVAILABLE'
+      );
+    }
+    throw new YouTubeError(
+      'Unable to retrieve song information. Please try again.',
+      502,
+      'METADATA_FAILED'
+    );
+  }
+
+  if (!bodyText.trim() || !contentType.toLowerCase().includes('application/json')) {
+    throw new YouTubeError(
+      'Unable to retrieve song information. Please try again.',
+      502,
+      'INVALID_METADATA_RESPONSE'
+    );
+  }
+
+  let data: OEmbedResponse;
+  try {
+    data = JSON.parse(bodyText) as OEmbedResponse;
+  } catch {
+    throw new YouTubeError(
+      'Unable to retrieve song information. Please try again.',
+      502,
+      'INVALID_METADATA_JSON'
+    );
+  }
 
   return {
     videoId: parsed.videoId,
@@ -44,7 +105,7 @@ export async function fetchYouTubeMetadata(rawUrl: string): Promise<YouTubeMetad
 
 /**
  * Attempts direct YouTube audio stream download with a strict bounded timeout.
- * If YouTube restricts stream access (bot check / 403 / cipher lock), fails gracefully
+ * If YouTube restricts stream access (bot check / 403 / cipher lock / private), fails gracefully
  * so the caller can honestly request an audio file upload instead.
  */
 export async function tryDownloadYouTubeAudio(
@@ -58,9 +119,17 @@ export async function tryDownloadYouTubeAudio(
         signal: AbortSignal.timeout(4500),
       }),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('YouTube audio stream access restricted or timed out')), 4500)
+        setTimeout(() => reject(new Error('Audio stream access timed out')), 4500)
       ),
     ]);
+
+    const videoDetails = info.videoDetails as (typeof info.videoDetails & { isPrivate?: boolean }) | undefined;
+    if (videoDetails?.isPrivate) {
+      return {
+        ok: false,
+        reason: 'This video is private or restricted. You can upload an audio file instead.',
+      };
+    }
 
     const format = chooseFormat(info.formats, {
       filter: [{ hasAudio: true, hasVideo: false }, { hasAudio: true }],
@@ -70,7 +139,7 @@ export async function tryDownloadYouTubeAudio(
     if (!format || !format.url) {
       return {
         ok: false,
-        reason: 'No direct audio-only stream was exposed by YouTube for this video.',
+        reason: "We couldn't access the song audio. You can upload an audio file instead.",
       };
     }
 
@@ -84,7 +153,7 @@ export async function tryDownloadYouTubeAudio(
         stream.destroy();
         writeStream.destroy();
         reject(new Error('Audio download timed out'));
-      }, 15000);
+      }, 12000);
 
       stream.on('error', (err: unknown) => {
         clearTimeout(timer);
@@ -106,7 +175,7 @@ export async function tryDownloadYouTubeAudio(
       fs.unlinkSync(outPath);
       return {
         ok: false,
-        reason: 'Downloaded YouTube audio stream was empty or blocked.',
+        reason: "We couldn't access the song audio. You can upload an audio file instead.",
       };
     }
 
@@ -115,11 +184,10 @@ export async function tryDownloadYouTubeAudio(
       : undefined;
 
     return { ok: true, filePath: outPath, durationSec };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+  } catch {
     return {
       ok: false,
-      reason: `Direct YouTube audio extraction is unavailable due to platform restrictions (${msg}). Please upload the audio file (MP3, WAV, M4A) to transcribe this track accurately.`,
+      reason: "We couldn't access the song audio. You can upload an audio file instead.",
     };
   }
 }

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { HomeView } from './components/HomeView';
 import { TopBar } from './components/TopBar';
 import { WorkspaceView } from './components/WorkspaceView';
+import { safeFetchJson } from './lib/apiClient';
 import { decodeSharePayload } from './lib/exporters';
 import {
   deleteSongFromLibrary,
@@ -43,13 +44,13 @@ export default function App() {
     }
 
     if (params.get('autostart') === '1') {
-      fetch('/api/demos/midnight-fingerstyle/transcribe', { method: 'POST' })
-        .then((r) => r.json())
+      safeFetchJson<{ transcription?: SongTranscription }>('/api/demos/midnight-fingerstyle/transcribe', {
+        method: 'POST',
+      })
         .then((data) => {
           if (data.transcription) {
-            const song = data.transcription as SongTranscription;
-            setActiveSong(song);
-            setRecentSongs(saveSongToLibrary(song));
+            setActiveSong(data.transcription);
+            setRecentSongs(saveSongToLibrary(data.transcription));
           }
         })
         .catch(() => {});

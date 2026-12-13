@@ -11,7 +11,7 @@ import { createServer as createViteServer } from 'vite';
 import { buildDemoTrackData, DEMO_TRACKS } from './server/audio/demoTracks';
 import { extractDspSummary, runLocalDspTranscription } from './server/audio/dsp';
 import { transcribeAudioWithGemini } from './server/audio/geminiTranscriber';
-import { fetchYouTubeMetadata, tryDownloadYouTubeAudio } from './server/youtube';
+import { fetchYouTubeMetadata, tryDownloadYouTubeAudio, YouTubeError } from './server/youtube';
 
 const execFileAsync = promisify(execFile);
 
@@ -34,52 +34,66 @@ async function transcodeForPlaybackAndAnalysis(
   const wavPath = path.join(AUDIO_DIR, `${fileId}-analysis.wav`);
   const aiMp3Path = path.join(AUDIO_DIR, `${fileId}-ai.mp3`);
 
-  // 1. High-quality stereo MP3 for browser audio player & seeking
-  await execFileAsync('ffmpeg', [
-    '-y',
-    '-i',
-    inputPath,
-    '-vn',
-    '-acodec',
-    'libmp3lame',
-    '-b:a',
-    '192k',
-    playbackPath,
-  ]);
+  // 1. High-quality stereo MP3 for browser audio player & seeking (bounded to 5 min)
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      '-i',
+      inputPath,
+      '-vn',
+      '-acodec',
+      'libmp3lame',
+      '-b:a',
+      '192k',
+      '-t',
+      '300',
+      playbackPath,
+    ],
+    { timeout: 30000 }
+  );
 
   // 2. Mono 22050Hz 16-bit PCM WAV for DSP onset/BPM/YIN/chromagram analysis
-  await execFileAsync('ffmpeg', [
-    '-y',
-    '-i',
-    inputPath,
-    '-vn',
-    '-ac',
-    '1',
-    '-ar',
-    '22050',
-    '-sample_fmt',
-    's16',
-    '-t',
-    '240', // analyze up to 4 minutes safely
-    wavPath,
-  ]);
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      '-i',
+      inputPath,
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      '22050',
+      '-sample_fmt',
+      's16',
+      '-t',
+      '180',
+      wavPath,
+    ],
+    { timeout: 30000 }
+  );
 
   // 3. Compact mono 16kHz MP3 for Gemini multimodal audio analysis
-  await execFileAsync('ffmpeg', [
-    '-y',
-    '-i',
-    inputPath,
-    '-vn',
-    '-ac',
-    '1',
-    '-ar',
-    '16000',
-    '-b:a',
-    '64k',
-    '-t',
-    '240',
-    aiMp3Path,
-  ]);
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      '-i',
+      inputPath,
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-b:a',
+      '48k',
+      '-t',
+      '180',
+      aiMp3Path,
+    ],
+    { timeout: 30000 }
+  );
 
   return { playbackFile, wavPath, aiMp3Path };
 }
@@ -183,6 +197,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to prepare demo audio.',
+        errorCode: 'DEMO_ERROR',
       });
     }
   });
@@ -194,14 +209,20 @@ async function startServer() {
       const metadata = await fetchYouTubeMetadata(url);
       res.json({ metadata });
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Could not fetch YouTube metadata.',
+      if (err instanceof YouTubeError) {
+        res.status(err.statusCode).json({ error: err.message, errorCode: err.errorCode });
+        return;
+      }
+      res.status(500).json({
+        error: 'Unable to retrieve song information. Please try again.',
+        errorCode: 'METADATA_ERROR',
       });
     }
   });
 
   // Attempt YouTube audio download + transcription; honestly inform user if audio is restricted
   app.post('/api/youtube/transcribe', async (req, res) => {
+    let downloadedPath: string | undefined;
     try {
       const url = String(req.body?.url || '');
       const mode = req.body?.mode === 'dsp' ? 'dsp' : 'ai';
@@ -222,6 +243,7 @@ async function startServer() {
         return;
       }
 
+      downloadedPath = download.filePath;
       const transcription = await runTranscriptionPipeline({
         inputPath: download.filePath,
         fileId,
@@ -245,8 +267,23 @@ async function startServer() {
         transcription,
       });
     } catch (err) {
+      if (downloadedPath && fs.existsSync(downloadedPath)) {
+        try {
+          fs.unlinkSync(downloadedPath);
+        } catch {
+          // ignore
+        }
+      }
+      if (err instanceof YouTubeError) {
+        res.status(err.statusCode).json({ error: err.message, errorCode: err.errorCode });
+        return;
+      }
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'YouTube transcription failed.',
+        error:
+          err instanceof Error && err.message
+            ? err.message
+            : 'Something went wrong while processing your song.',
+        errorCode: 'YOUTUBE_TRANSCRIBE_ERROR',
       });
     }
   });
@@ -255,7 +292,10 @@ async function startServer() {
   app.post('/api/audio/upload', upload.single('audio'), async (req, res) => {
     const file = req.file;
     if (!file) {
-      res.status(400).json({ error: 'Please select an audio file to transcribe.' });
+      res.status(400).json({
+        error: 'Please select an audio file to transcribe.',
+        errorCode: 'MISSING_AUDIO_FILE',
+      });
       return;
     }
 
@@ -295,8 +335,11 @@ async function startServer() {
       } catch {
         // ignore
       }
-      const message = err instanceof Error ? err.message : 'Audio transcription failed.';
-      res.status(500).json({ error: message });
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Something went wrong while processing your audio file.';
+      res.status(500).json({ error: message, errorCode: 'UPLOAD_TRANSCRIBE_ERROR' });
     }
   });
 
@@ -305,7 +348,7 @@ async function startServer() {
     const safeName = path.basename(req.params.fileId);
     const fullPath = path.join(AUDIO_DIR, safeName);
     if (!fs.existsSync(fullPath)) {
-      res.status(404).json({ error: 'Audio stream not found.' });
+      res.status(404).json({ error: 'Audio stream not found.', errorCode: 'AUDIO_NOT_FOUND' });
       return;
     }
 
@@ -336,6 +379,47 @@ async function startServer() {
       fs.createReadStream(fullPath).pipe(res);
     }
   });
+
+  // Ensure unknown /api/* routes always return structured JSON (never HTML fallback)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.', errorCode: 'NOT_FOUND' });
+  });
+
+  // Global JSON error handler for body-parser, multer, or unexpected Express errors
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (err instanceof multer.MulterError) {
+        const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+        const msg =
+          err.code === 'LIMIT_FILE_SIZE'
+            ? 'The audio file exceeds the 50 MB size limit.'
+            : 'Invalid audio upload request.';
+        res.status(status).json({ error: msg, errorCode: err.code });
+        return;
+      }
+      if (err instanceof SyntaxError && 'body' in err) {
+        res.status(400).json({ error: 'Invalid JSON request body.', errorCode: 'INVALID_JSON' });
+        return;
+      }
+      if (req.path.startsWith('/api')) {
+        res.status(500).json({
+          error: 'Something went wrong while processing your request.',
+          errorCode: 'INTERNAL_ERROR',
+        });
+        return;
+      }
+      next(err);
+    }
+  );
 
   // Vite middleware in dev, static dist in production
   if (process.env.NODE_ENV !== 'production') {

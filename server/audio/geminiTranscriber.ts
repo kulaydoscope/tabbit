@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { classifyNoteDivision } from '../../src/lib/rhythmEngine';
 import { midiToNoteInfo, noteNameToMidi, optimizeGuitarFingerings } from '../../src/lib/tabGenerator';
 import type {
@@ -15,7 +15,7 @@ function createGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Add it in Settings > Secrets or use Local DSP analysis.'
+      'AI transcription key is not configured. Add GEMINI_API_KEY in Settings > Secrets or switch to Local DSP Only.'
     );
   }
   return new GoogleGenAI({
@@ -26,6 +26,33 @@ function createGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function toFriendlyGeminiError(err: unknown): Error {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+
+  if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('403')) {
+    return new Error(
+      'AI API key is invalid or unauthorized. Please check Settings > Secrets or switch to Local DSP Only.'
+    );
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+    return new Error(
+      'The AI transcription service reached its rate limit. Please wait a moment or switch to Local DSP Only.'
+    );
+  }
+  if (lower.includes('503') || lower.includes('unavailable') || lower.includes('high demand')) {
+    return new Error(
+      'The AI transcription service is temporarily busy. Please try again in a moment or switch to Local DSP Only.'
+    );
+  }
+  if (lower.includes('timeout') || lower.includes('aborted')) {
+    return new Error(
+      'AI transcription took too long to respond. Try again or switch to Local DSP Only.'
+    );
+  }
+  return new Error('Something went wrong while analyzing the song audio. Please try again or switch to Local DSP Only.');
 }
 
 const VALID_TECHNIQUES = new Set<Technique>([
@@ -178,97 +205,117 @@ Your task is accurate musical transcription for guitarists:
    - bassNotes: bass guitar root/groove notes (octave 1-3)
 5. Mark uncertain passages with confidence < 0.65 rather than guessing wildly. Cover the audio duration faithfully.`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: params.mimeType,
-            data: base64Audio,
+  let responseText = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: params.mimeType,
+                data: base64Audio,
+              },
+            },
+            { text: prompt },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction:
+            'You are an expert audio transcription engineer and session guitarist. Output strictly valid JSON matching the schema with accurate timestamps, pitches, chords, and rhythmic durations.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              bpm: { type: Type.NUMBER },
+              timeSignatureNumerator: { type: Type.INTEGER },
+              timeSignatureDenominator: { type: Type.INTEGER },
+              keySignature: { type: Type.STRING },
+              analysisSummary: { type: Type.STRING },
+              tempoChanges: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    timestamp: { type: Type.NUMBER },
+                    bpm: { type: Type.NUMBER },
+                  },
+                  required: ['timestamp', 'bpm'],
+                },
+              },
+              sections: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    name: { type: Type.STRING },
+                    startTime: { type: Type.NUMBER },
+                    endTime: { type: Type.NUMBER },
+                  },
+                  required: ['name', 'startTime', 'endTime'],
+                },
+              },
+              chords: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    name: { type: Type.STRING },
+                    root: { type: Type.STRING },
+                    quality: { type: Type.STRING },
+                    startTime: { type: Type.NUMBER },
+                    endTime: { type: Type.NUMBER },
+                    durationBeats: { type: Type.NUMBER },
+                    sectionName: { type: Type.STRING },
+                    confidence: { type: Type.NUMBER },
+                  },
+                  required: ['name', 'root', 'quality', 'startTime', 'endTime', 'durationBeats', 'sectionName', 'confidence'],
+                },
+              },
+              rhythmNotes: { type: Type.ARRAY, items: NOTE_SCHEMA },
+              leadNotes: { type: Type.ARRAY, items: NOTE_SCHEMA },
+              soloNotes: { type: Type.ARRAY, items: NOTE_SCHEMA },
+              bassNotes: { type: Type.ARRAY, items: NOTE_SCHEMA },
+            },
+            required: [
+              'bpm',
+              'timeSignatureNumerator',
+              'timeSignatureDenominator',
+              'keySignature',
+              'sections',
+              'chords',
+              'rhythmNotes',
+              'leadNotes',
+              'bassNotes',
+            ],
           },
         },
-        { text: prompt },
-      ],
-    },
-    config: {
-      systemInstruction:
-        'You are an expert audio transcription engineer and session guitarist. Output strictly valid JSON matching the schema with accurate timestamps, pitches, chords, and rhythmic durations.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          bpm: { type: Type.NUMBER },
-          timeSignatureNumerator: { type: Type.INTEGER },
-          timeSignatureDenominator: { type: Type.INTEGER },
-          keySignature: { type: Type.STRING },
-          analysisSummary: { type: Type.STRING },
-          tempoChanges: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                timestamp: { type: Type.NUMBER },
-                bpm: { type: Type.NUMBER },
-              },
-              required: ['timestamp', 'bpm'],
-            },
-          },
-          sections: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING },
-                startTime: { type: Type.NUMBER },
-                endTime: { type: Type.NUMBER },
-              },
-              required: ['name', 'startTime', 'endTime'],
-            },
-          },
-          chords: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING },
-                root: { type: Type.STRING },
-                quality: { type: Type.STRING },
-                startTime: { type: Type.NUMBER },
-                endTime: { type: Type.NUMBER },
-                durationBeats: { type: Type.NUMBER },
-                sectionName: { type: Type.STRING },
-                confidence: { type: Type.NUMBER },
-              },
-              required: ['name', 'root', 'quality', 'startTime', 'endTime', 'durationBeats', 'sectionName', 'confidence'],
-            },
-          },
-          rhythmNotes: { type: Type.ARRAY, items: NOTE_SCHEMA },
-          leadNotes: { type: Type.ARRAY, items: NOTE_SCHEMA },
-          soloNotes: { type: Type.ARRAY, items: NOTE_SCHEMA },
-          bassNotes: { type: Type.ARRAY, items: NOTE_SCHEMA },
-        },
-        required: [
-          'bpm',
-          'timeSignatureNumerator',
-          'timeSignatureDenominator',
-          'keySignature',
-          'sections',
-          'chords',
-          'rhythmNotes',
-          'leadNotes',
-          'bassNotes',
-        ],
-      },
-    },
-  });
-
-  const text = (response.text ?? '').trim();
-  if (!text) {
-    throw new Error('Gemini returned an empty transcription response.');
+      });
+      responseText = (response.text ?? '').trim();
+      break;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE');
+      if (isTransient && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 900));
+        continue;
+      }
+      throw toFriendlyGeminiError(err);
+    }
   }
 
-  const parsed = JSON.parse(text) as RawAiResponse;
+  if (!responseText) {
+    throw new Error('The AI returned an empty transcription. Please try again or switch to Local DSP Only.');
+  }
+
+  let parsed: RawAiResponse;
+  try {
+    parsed = JSON.parse(responseText) as RawAiResponse;
+  } catch {
+    throw new Error('The AI returned an incomplete transcription. Please try again or switch to Local DSP Only.');
+  }
   const bpm = Math.max(40, Math.min(240, Math.round(parsed.bpm || params.dspEstimatedBpm || 120)));
   const timeSignature: TimeSignature = {
     numerator: parsed.timeSignatureNumerator || 4,

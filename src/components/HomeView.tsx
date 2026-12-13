@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { APP_CONFIG } from '../config/app';
+import { safeFetchJson } from '../lib/apiClient';
 import { isValidYouTubeUrl } from '../lib/youtube';
 import type { SongTranscription, YouTubeMetadata } from '../types/music';
 import { formatTime } from './AudioPlayerBar';
@@ -59,12 +60,12 @@ export function HomeView({
   const [imgErrorIds, setImgErrorIds] = useState<Record<string, boolean>>({});
 
   const abortRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const fallbackFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    fetch('/api/demos')
-      .then((r) => r.json())
+    safeFetchJson<{ demos?: DemoTrackSummary[] }>('/api/demos')
       .then((data) => {
         if (Array.isArray(data.demos)) setDemos(data.demos);
       })
@@ -95,11 +96,14 @@ export function HomeView({
   const handleCancelProcessing = () => {
     abortRef.current?.abort();
     abortRef.current = null;
+    inFlightRef.current = false;
     setIsProcessing(false);
   };
 
   const handleYouTubeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (inFlightRef.current || isProcessing) return;
+
     setErrorMessage(null);
     setPendingYoutubeMeta(null);
 
@@ -115,46 +119,55 @@ export function HomeView({
 
     const controller = new AbortController();
     abortRef.current = controller;
+    inFlightRef.current = true;
     setIsProcessing(true);
 
     try {
-      const resp = await fetch('/api/youtube/transcribe', {
+      const data = await safeFetchJson<{
+        audioAvailable?: boolean;
+        metadata?: YouTubeMetadata;
+        transcription?: SongTranscription;
+      }>('/api/youtube/transcribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: trimmed, mode: analysisMode }),
         signal: controller.signal,
       });
 
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'Could not process YouTube link.');
-      }
-
       if (!data.audioAvailable && data.metadata) {
-        setPendingYoutubeMeta(data.metadata as YouTubeMetadata);
-        setIsProcessing(false);
+        setPendingYoutubeMeta(data.metadata);
         return;
       }
 
       if (data.transcription) {
-        onTranscriptionReady(data.transcription as SongTranscription);
+        onTranscriptionReady(data.transcription);
+        return;
       }
+
+      throw new Error('Unable to retrieve song information. Please try again.');
     } catch (err) {
       if ((err as Error).name === 'AbortError') {
         setErrorMessage('Transcription cancelled.');
       } else {
-        setErrorMessage(err instanceof Error ? err.message : 'Transcription failed.');
+        setErrorMessage(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Something went wrong while processing your song.'
+        );
       }
     } finally {
+      inFlightRef.current = false;
       setIsProcessing(false);
       abortRef.current = null;
     }
   };
 
   const uploadAudioFile = async (file: File, linkedMeta?: YouTubeMetadata | null) => {
+    if (inFlightRef.current || isProcessing) return;
     setErrorMessage(null);
     const controller = new AbortController();
     abortRef.current = controller;
+    inFlightRef.current = true;
     setIsProcessing(true);
 
     try {
@@ -168,56 +181,67 @@ export function HomeView({
         formData.append('thumbnailUrl', linkedMeta.thumbnailUrl);
       }
 
-      const resp = await fetch('/api/audio/upload', {
+      const data = await safeFetchJson<{ transcription?: SongTranscription }>('/api/audio/upload', {
         method: 'POST',
         body: formData,
         signal: controller.signal,
       });
 
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'Audio transcription failed.');
-      }
-
       if (data.transcription) {
         setPendingYoutubeMeta(null);
-        onTranscriptionReady(data.transcription as SongTranscription);
+        onTranscriptionReady(data.transcription);
+        return;
       }
+
+      throw new Error('Something went wrong while processing your audio file.');
     } catch (err) {
       if ((err as Error).name === 'AbortError') {
         setErrorMessage('Audio upload and transcription cancelled.');
       } else {
-        setErrorMessage(err instanceof Error ? err.message : 'Could not transcribe audio file.');
+        setErrorMessage(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Something went wrong while processing your audio file.'
+        );
       }
     } finally {
+      inFlightRef.current = false;
       setIsProcessing(false);
       abortRef.current = null;
     }
   };
 
   const handleLoadDemo = async (demoId: string) => {
+    if (inFlightRef.current || isProcessing) return;
     setErrorMessage(null);
     const controller = new AbortController();
     abortRef.current = controller;
+    inFlightRef.current = true;
     setIsProcessing(true);
 
     try {
-      const resp = await fetch(`/api/demos/${encodeURIComponent(demoId)}/transcribe`, {
-        method: 'POST',
-        signal: controller.signal,
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'Could not load studio sample.');
-      }
+      const data = await safeFetchJson<{ transcription?: SongTranscription }>(
+        `/api/demos/${encodeURIComponent(demoId)}/transcribe`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+        }
+      );
       if (data.transcription) {
-        onTranscriptionReady(data.transcription as SongTranscription);
+        onTranscriptionReady(data.transcription);
+        return;
       }
+      throw new Error('Unable to load studio sample.');
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
-        setErrorMessage(err instanceof Error ? err.message : 'Failed to load sample.');
+        setErrorMessage(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to load studio sample. Please try again.'
+        );
       }
     } finally {
+      inFlightRef.current = false;
       setIsProcessing(false);
       abortRef.current = null;
     }
@@ -237,7 +261,7 @@ export function HomeView({
         </div>
 
         {/* YouTube URL Form */}
-        <form onSubmit={handleYouTubeSubmit} className="space-y-3">
+        <form onSubmit={handleYouTubeSubmit} noValidate className="space-y-3">
           <label
             htmlFor="youtube-url-input"
             className="block text-xs font-medium text-slate-600 dark:text-slate-400"
