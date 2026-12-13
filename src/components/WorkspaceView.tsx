@@ -10,6 +10,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { resolveApiAssetUrl } from '../lib/apiClient';
 import {
   encodeSharePayload,
   exportToAsciiTab,
@@ -324,7 +325,7 @@ export function WorkspaceView({ song, onUpdateSong, onBackHome }: WorkspaceViewP
       {song.audioUrl && (
         <audio
           ref={audioRef}
-          src={song.audioUrl}
+          src={resolveApiAssetUrl(song.audioUrl)}
           preload="auto"
           onEnded={() => setIsPlaying(false)}
         />

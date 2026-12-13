@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
-import { parseSafeJsonResponse } from './apiClient.ts';
+import { buildApiUrl, parseSafeJsonResponse, resolveApiAssetUrl } from './apiClient.ts';
 import { fetchYouTubeMetadata, YouTubeError } from '../../server/youtube.ts';
 import { createApiApp } from '../../server.ts';
 
@@ -144,9 +144,41 @@ test('Express API server handles POST/GET routes, OPTIONS preflight, and 405 All
     assert.equal(badUrlRes.status, 400);
     const badUrlJson = (await badUrlRes.json()) as { errorCode: string };
     assert.equal(badUrlJson.errorCode, 'INVALID_URL');
+
+    // Demo transcription + Range audio streaming (206 Partial Content + CORS expose headers)
+    const demoRes = await fetch(`${baseUrl}/api/demos/midnight-fingerstyle/transcribe`, {
+      method: 'POST',
+    });
+    assert.equal(demoRes.status, 200);
+    const demoJson = (await demoRes.json()) as { transcription: { audioUrl: string } };
+    assert.ok(demoJson.transcription.audioUrl.startsWith('/api/audio/stream/'));
+
+    const streamRes = await fetch(`${baseUrl}${demoJson.transcription.audioUrl}`, {
+      headers: { Range: 'bytes=0-1023' },
+    });
+    assert.equal(streamRes.status, 206);
+    assert.equal(streamRes.headers.get('accept-ranges'), 'bytes');
+    assert.ok(streamRes.headers.get('access-control-expose-headers')?.includes('Content-Range'));
   } finally {
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve()))
     );
   }
+});
+
+test('buildApiUrl and resolveApiAssetUrl resolve relative paths cleanly for unified and split hosting', () => {
+  assert.equal(buildApiUrl('/api/youtube/transcribe', ''), '/api/youtube/transcribe');
+  assert.equal(
+    buildApiUrl('/api/youtube/transcribe', 'https://tabbit-api.example.com/'),
+    'https://tabbit-api.example.com/api/youtube/transcribe'
+  );
+  assert.equal(
+    resolveApiAssetUrl('/api/audio/stream/demo.wav', 'https://tabbit-api.example.com/'),
+    'https://tabbit-api.example.com/api/audio/stream/demo.wav'
+  );
+  assert.equal(
+    resolveApiAssetUrl('https://cdn.example.com/song.mp3', 'https://tabbit-api.example.com/'),
+    'https://cdn.example.com/song.mp3'
+  );
+  assert.equal(resolveApiAssetUrl(undefined, 'https://tabbit-api.example.com/'), undefined);
 });

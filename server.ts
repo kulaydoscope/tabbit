@@ -181,17 +181,26 @@ export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
 
-  // CORS & OPTIONS preflight handling for API endpoints
+  // CORS & OPTIONS preflight handling for API endpoints (supports CORS_ORIGIN allowlist)
+  const configuredOrigins = (process.env.CORS_ORIGIN || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
   app.use('/api', (req, res, next) => {
     const origin = req.headers.origin;
     if (origin) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
+      const normalizedOrigin = origin.replace(/\/+$/, '');
+      if (configuredOrigins.length === 0 || configuredOrigins.includes(normalizedOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      }
     } else {
       res.setHeader('Access-Control-Allow-Origin', '*');
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Range');
+    res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, Content-Length');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -396,8 +405,10 @@ export function createApiApp(): express.Express {
     const range = req.headers.range;
     if (range) {
       const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : total - 1;
+      const rawStart = parseInt(parts[0], 10);
+      const rawEnd = parts[1] ? parseInt(parts[1], 10) : total - 1;
+      const start = Math.max(0, Math.min(total - 1, Number.isFinite(rawStart) ? rawStart : 0));
+      const end = Math.max(start, Math.min(total - 1, Number.isFinite(rawEnd) ? rawEnd : total - 1));
       const chunkSize = end - start + 1;
       res.writeHead(206, {
         'Content-Range': `bytes ${start}-${end}/${total}`,
