@@ -1,0 +1,6 @@
+{
+  "name": "Tabbit",
+  "description": "Find a song. Get the tabs. Play along. AI-powered YouTube and audio-to-guitar tablature transcription with synchronized playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
